@@ -29,6 +29,8 @@ implementation("one.truto:truto-java-sdk:0.1.0")
 
 Requires Java 11 or later. The only runtime dependency is Jackson.
 
+Guide: <https://truto.one/docs/sdks/java>.
+
 ## Quick start
 
 ```java
@@ -162,7 +164,9 @@ the raw JSON and decode on demand: `pagination.asIntegrationPagePagination()`.
 
 ## Errors
 
-Every failure is a `TrutoException` (unchecked):
+Invalid arguments, such as an empty ID or a missing token, throw
+`IllegalArgumentException`. Every API and network failure is a
+`TrutoException` (unchecked):
 
 ```java
 try {
