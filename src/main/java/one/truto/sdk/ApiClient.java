@@ -3,11 +3,14 @@ package one.truto.sdk;
 import com.fasterxml.jackson.databind.JavaType;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.io.IOException;
+import java.net.ConnectException;
 import java.net.URI;
 import java.net.http.HttpClient;
+import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
+import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -19,8 +22,11 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Flow;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
+import java.util.function.Supplier;
 import one.truto.sdk.models.TrutoRecord;
 
 /**
@@ -39,17 +45,19 @@ public final class ApiClient {
     private final HttpClient http;
     private final Duration timeout;
     private final int maxRetries;
+    private final Boolean safeToRetry;
     private final Duration defaultRetryAfter;
     private final RetryListener onRetry;
     private final RateLimitListener onRateLimited;
 
     ApiClient(String baseUrl, String token, HttpClient http, Duration timeout, int maxRetries,
-            Duration defaultRetryAfter, RetryListener onRetry, RateLimitListener onRateLimited) {
+            Boolean safeToRetry, Duration defaultRetryAfter, RetryListener onRetry, RateLimitListener onRateLimited) {
         this.baseUrl = baseUrl;
         this.token = token;
         this.http = http;
         this.timeout = timeout;
         this.maxRetries = maxRetries;
+        this.safeToRetry = safeToRetry;
         this.defaultRetryAfter = defaultRetryAfter;
         this.onRetry = onRetry;
         this.onRateLimited = onRateLimited;
@@ -143,7 +151,8 @@ public final class ApiClient {
      */
     public <T> T request(String method, String path, Map<String, ?> query, Object body,
             RequestOptions options, Class<T> type) {
-        return decode(send(method, path, query, body, options), Json.shared().constructType(type));
+        JavaType jt = Json.shared().constructType(type);
+        return run(new Call(method, path, query, body, options), r -> decode(r, jt));
     }
 
     /**
@@ -161,7 +170,7 @@ public final class ApiClient {
     public <T> CompletableFuture<T> requestAsync(String method, String path, Map<String, ?> query,
             Object body, RequestOptions options, Class<T> type) {
         JavaType jt = Json.shared().constructType(type);
-        return sendAsync(method, path, query, body, options).thenApply(r -> decode(r, jt));
+        return runAsync(() -> new Call(method, path, query, body, options), r -> decode(r, jt));
     }
 
     /**
@@ -175,7 +184,7 @@ public final class ApiClient {
      * @return the page
      */
     public <T> Page<T> page(String path, Map<String, ?> query, RequestOptions options, Class<T> itemType) {
-        return decodePage(send("GET", path, query, null, options), itemType);
+        return run(new Call("GET", path, query, null, options), r -> decodePage(r, itemType));
     }
 
     /**
@@ -190,7 +199,7 @@ public final class ApiClient {
      */
     public <T> CompletableFuture<Page<T>> pageAsync(String path, Map<String, ?> query,
             RequestOptions options, Class<T> itemType) {
-        return sendAsync("GET", path, query, null, options).thenApply(r -> decodePage(r, itemType));
+        return runAsync(() -> new Call("GET", path, query, null, options), r -> decodePage(r, itemType));
     }
 
     /**
@@ -271,13 +280,38 @@ public final class ApiClient {
 
     // ---------------------------------------------------------------- transport
 
+    private <T> T run(Call call, Function<RawResponse, T> decode) {
+        return call.decoded(send(call), decode);
+    }
+
+    private <T> CompletableFuture<T> runAsync(Supplier<Call> make, Function<RawResponse, T> decode) {
+        Call call;
+        try {
+            call = make.get();
+        } catch (RuntimeException e) {
+            return CompletableFuture.failedFuture(e);
+        }
+        return sendAsync(call).thenApply(r -> call.decoded(r, decode));
+    }
+
+    /** One logical call: its settings, and what is known about it across its tries. */
     private final class Call {
-        final HttpRequest request;
-        final int maxRetries;
+        final RetryRules rules;
         final boolean noRetry;
+        final int maxRetries;
         final Set<Integer> retryStatusCodes;
         final RetryListener onRetry;
         final RateLimitListener onRateLimited;
+        /** The caller's choice; null when there is none, or when the call goes out once anyway. */
+        final Boolean safeToRetry;
+        final boolean read;
+        /** "POST /unified/crm/contacts", for messages. */
+        final String name;
+        private final String method;
+        private final HttpRequest.Builder builder;
+        private final HttpRequest.BodyPublisher body;
+        /** A try of this call may have written something. It stays true for the tries after it. */
+        private volatile boolean unclearWrite;
 
         Call(String method, String path, Map<String, ?> query, Object body, RequestOptions o) {
             RequestOptions opts = o == null ? RequestOptions.none() : o;
@@ -290,17 +324,27 @@ public final class ApiClient {
                     .setHeader("Accept", "application/json")
                     .setHeader("User-Agent", "truto-java-sdk/" + TrutoClient.VERSION);
             HttpRequest.BodyPublisher publisher = HttpRequest.BodyPublishers.noBody();
+            byte[] json = null;
             if (body != null) {
                 b.setHeader("Content-Type", "application/json");
-                publisher = HttpRequest.BodyPublishers.ofByteArray(Json.toJsonBytes(body));
+                json = Json.toJsonBytes(body);
+                publisher = HttpRequest.BodyPublishers.ofByteArray(json);
             }
             for (Map.Entry<String, String> h : opts.headers().entrySet()) {
                 b.setHeader(h.getKey(), h.getValue());
             }
-            b.method(method, publisher);
-            this.request = b.build();
+            HttpRequest built = b.method(method, publisher).build();
+            boolean hasKey = !built.headers().firstValue("Idempotency-Key").orElse("").trim().isEmpty();
+            this.method = method;
+            this.builder = b;
+            this.body = publisher;
+            this.name = method + " " + built.uri().getPath();
+            this.rules = RetryRules.of(method, p, json, hasKey);
+            Boolean safe = opts.safeToRetry() != null ? opts.safeToRetry() : ApiClient.this.safeToRetry;
+            this.safeToRetry = rules.once ? null : safe;
+            this.read = safeToRetry != null ? safeToRetry : rules.read;
             this.maxRetries = opts.maxRetries() != null ? opts.maxRetries() : ApiClient.this.maxRetries;
-            this.noRetry = opts.noRetry();
+            this.noRetry = opts.noRetry() || rules.once;
             Set<Integer> codes = new HashSet<>(DEFAULT_RETRY_STATUS_CODES);
             codes.addAll(opts.retryStatusCodes());
             this.retryStatusCodes = codes;
@@ -312,17 +356,57 @@ public final class ApiClient {
             return !noRetry && retries < maxRetries;
         }
 
+        /**
+         * Takes note of a failed try and says whether the rules allow another one. After an
+         * unclear answer the call may have run, so only a read, or a call the caller allows,
+         * goes out again.
+         *
+         * @param status the status, or 0 for no answer
+         * @param marked whether the answer itself says that something may have been written
+         */
+        private boolean mayRepeat(int status, boolean marked) {
+            boolean unclear = marked || status == 0 || status == 408 || status >= 500;
+            if (!unclear) {
+                return true;
+            }
+            boolean allowed = Boolean.TRUE.equals(safeToRetry);
+            if (!read || marked || (allowed && rules.keyed)) {
+                unclearWrite = true;
+            }
+            return allowed || (read && !marked);
+        }
+
         /** Milliseconds to wait before retrying this response, or -1 to give up. */
-        long retryDelay(RawResponse r, int retries) {
-            if (!canRetry(retries) || !retryStatusCodes.contains(r.statusCode())) {
+        long retryDelay(RawResponse r, TrutoException error, int retries) {
+            int status = r.statusCode();
+            if (!mayRepeat(status, isMarkedUnclear(error)) || !canRetry(retries)
+                    || !retryStatusCodes.contains(status)) {
                 return -1;
             }
-            if (r.statusCode() == 429) {
+            if (status == 429) {
                 long seconds = parseRetryAfter(r.header("retry-after"));
+                if (seconds < 0) {
+                    seconds = Math.max(0, (defaultRetryAfter.toMillis() + 999) / 1000);
+                }
                 if (onRateLimited != null) {
                     onRateLimited.onRateLimited(seconds, retries);
                 }
                 return seconds * 1000;
+            }
+            if (status == 425) {
+                long seconds = parseRetryAfter(r.header("retry-after"));
+                if (seconds >= 0) {
+                    return seconds * 1000;
+                }
+            }
+            return backoff(retries + 1);
+        }
+
+        /** Milliseconds to wait before retrying a try that got no answer, or -1 to give up. */
+        long retryDelay(IOException failure, Attempt attempt, int retries) {
+            boolean allowed = attempt.nothingSent(failure) || mayRepeat(0, false);
+            if (!allowed || failure instanceof HttpTimeoutException || !canRetry(retries)) {
+                return -1;
             }
             return backoff(retries + 1);
         }
@@ -332,20 +416,93 @@ public final class ApiClient {
                 onRetry.onRetry(retryCount, status);
             }
         }
-    }
 
-    private long parseRetryAfter(String header) {
-        if (header != null) {
+        /** The error the caller gets, which says so when a write may have gone through. */
+        <E extends TrutoException> E failed(E error) {
+            if (unclearWrite && !rules.noRecord) {
+                error.markUnclearWrite(rules.keyed);
+            }
+            return error;
+        }
+
+        TrutoException failed(IOException e) {
+            return failed(e instanceof HttpTimeoutException
+                    ? new TrutoTimeoutException("request timed out: " + name, e)
+                    : new TrutoTransportException("request failed: " + name + ": " + e, e));
+        }
+
+        /** Decodes a successful answer. The call ran, also when its answer cannot be read. */
+        <T> T decoded(RawResponse r, Function<RawResponse, T> decode) {
             try {
-                long v = Long.parseLong(header.trim());
-                if (v >= 0) {
-                    return v;
-                }
-            } catch (NumberFormatException ignored) {
-                // fall through to the default
+                return decode.apply(r);
+            } catch (TrutoDecodeException e) {
+                mayRepeat(0, false);
+                throw failed(e);
             }
         }
-        return Math.max(0, (defaultRetryAfter.toMillis() + 999) / 1000);
+
+        void sleep(long ms) {
+            if (ms <= 0) {
+                return;
+            }
+            try {
+                Thread.sleep(ms);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw failed(new TrutoTransportException("interrupted while waiting to retry", e));
+            }
+        }
+    }
+
+    /** One try of a call. It knows whether the HTTP client got as far as writing the request. */
+    private static final class Attempt implements HttpRequest.BodyPublisher {
+        final HttpRequest request;
+        private final HttpRequest.BodyPublisher body;
+        private volatile boolean started;
+
+        Attempt(Call call) {
+            this.body = call.body;
+            this.request = call.builder.copy().method(call.method, this).build();
+        }
+
+        /**
+         * Whether the server got nothing. A refused connection alone does not show it: the
+         * request may have arrived somewhere that then redirected it to a dead address.
+         */
+        boolean nothingSent(IOException e) {
+            return !started && (e instanceof ConnectException || e instanceof HttpConnectTimeoutException);
+        }
+
+        // The client needs the length for the headers, so it asks for it before it writes them.
+        @Override
+        public long contentLength() {
+            started = true;
+            return body.contentLength();
+        }
+
+        @Override
+        public void subscribe(Flow.Subscriber<? super ByteBuffer> subscriber) {
+            started = true;
+            body.subscribe(subscriber);
+        }
+    }
+
+    private static boolean isMarkedUnclear(TrutoException error) {
+        JsonNode body = error.getJsonBody();
+        JsonNode mark = body == null ? null : body.get("truto_write_result");
+        return mark != null && mark.isTextual() && mark.asText().equals("unclear");
+    }
+
+    /** The header's whole seconds, or -1. */
+    private static long parseRetryAfter(String header) {
+        if (header != null) {
+            try {
+                return Math.max(-1, Long.parseLong(header.trim()));
+            } catch (NumberFormatException ignored) {
+                // not whole seconds
+            }
+        }
+        return -1;
     }
 
     private static long backoff(int attempt) {
@@ -354,7 +511,9 @@ public final class ApiClient {
     }
 
     /**
-     * Sends a request with retries and returns the raw 2xx response.
+     * Sends a request with retries and returns the raw 2xx response. A write is not sent again
+     * after an answer that leaves open whether it went through; see
+     * {@link RequestOptions.Builder#safeToRetry}.
      *
      * @param method HTTP method
      * @param path path relative to the base URL
@@ -367,42 +526,45 @@ public final class ApiClient {
      * @throws TrutoTransportException when no response could be obtained
      */
     public RawResponse send(String method, String path, Map<String, ?> query, Object body, RequestOptions options) {
-        Call call = new Call(method, path, query, body, options);
+        return send(new Call(method, path, query, body, options));
+    }
+
+    private RawResponse send(Call call) {
         int retries = 0;
         while (true) {
-            HttpResponse<byte[]> resp;
+            Attempt attempt = new Attempt(call);
+            long delay;
+            int status = 0;
             try {
-                resp = http.send(call.request, HttpResponse.BodyHandlers.ofByteArray());
-            } catch (HttpTimeoutException e) {
-                throw timeoutError(call, e);
-            } catch (IOException e) {
-                if (!call.canRetry(retries)) {
-                    throw transportError(call, e);
+                RawResponse raw = toRaw(http.send(attempt.request, HttpResponse.BodyHandlers.ofByteArray()));
+                status = raw.statusCode();
+                if (status >= 200 && status < 300) {
+                    return raw;
                 }
-                sleep(backoff(retries + 1));
-                retries++;
-                call.beforeRetry(retries, 0);
-                continue;
+                TrutoException error = errorFor(raw);
+                delay = call.retryDelay(raw, error, retries);
+                if (delay < 0) {
+                    throw call.failed(error);
+                }
+            } catch (IOException e) {
+                delay = call.retryDelay(e, attempt, retries);
+                if (delay < 0) {
+                    throw call.failed(e);
+                }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                throw new TrutoTransportException("interrupted while sending request", e);
+                call.mayRepeat(0, false);
+                throw call.failed(new TrutoTransportException("interrupted while sending request", e));
             }
-            RawResponse raw = toRaw(resp);
-            if (raw.statusCode() >= 200 && raw.statusCode() < 300) {
-                return raw;
-            }
-            long delay = call.retryDelay(raw, retries);
-            if (delay < 0) {
-                throw errorFor(raw);
-            }
-            sleep(delay);
+            call.sleep(delay);
             retries++;
-            call.beforeRetry(retries, raw.statusCode());
+            call.beforeRetry(retries, status);
         }
     }
 
     /**
-     * Async form of {@link #send}. Cancelling the returned future stops further retries.
+     * Async form of {@link #send}. Cancelling the returned future stops further retries. A write
+     * that is cancelled after it was sent may still have gone through.
      *
      * @param method HTTP method
      * @param path path relative to the base URL
@@ -413,14 +575,17 @@ public final class ApiClient {
      */
     public CompletableFuture<RawResponse> sendAsync(String method, String path, Map<String, ?> query,
             Object body, RequestOptions options) {
-        CompletableFuture<RawResponse> result = new CompletableFuture<>();
         Call call;
         try {
             call = new Call(method, path, query, body, options);
         } catch (RuntimeException e) {
-            result.completeExceptionally(e);
-            return result;
+            return CompletableFuture.failedFuture(e);
         }
+        return sendAsync(call); // not a future derived from it, because cancelling that one stops nothing
+    }
+
+    private CompletableFuture<RawResponse> sendAsync(Call call) {
+        CompletableFuture<RawResponse> result = new CompletableFuture<>();
         attempt(call, 0, result);
         return result;
     }
@@ -429,8 +594,9 @@ public final class ApiClient {
         if (result.isDone()) {
             return;
         }
+        Attempt attempt = new Attempt(call);
         CompletableFuture<HttpResponse<byte[]>> f =
-                http.sendAsync(call.request, HttpResponse.BodyHandlers.ofByteArray());
+                http.sendAsync(attempt.request, HttpResponse.BodyHandlers.ofByteArray());
         result.whenComplete((r, e) -> {
             if (result.isCancelled()) {
                 f.cancel(true);
@@ -438,34 +604,36 @@ public final class ApiClient {
         });
         f.whenComplete((resp, err) -> {
             try {
+                long delay;
+                int status = 0;
                 if (err != null) {
                     Throwable c = unwrap(err);
-                    if (c instanceof HttpTimeoutException) {
-                        result.completeExceptionally(timeoutError(call, c));
-                    } else if (c instanceof IOException && call.canRetry(retries)) {
-                        later(backoff(retries + 1), result, () -> {
-                            call.beforeRetry(retries + 1, 0);
-                            attempt(call, retries + 1, result);
-                        });
-                    } else if (c instanceof IOException) {
-                        result.completeExceptionally(transportError(call, c));
-                    } else {
+                    if (!(c instanceof IOException)) {
                         result.completeExceptionally(c);
+                        return;
                     }
-                    return;
+                    delay = call.retryDelay((IOException) c, attempt, retries);
+                    if (delay < 0) {
+                        result.completeExceptionally(call.failed((IOException) c));
+                        return;
+                    }
+                } else {
+                    RawResponse raw = toRaw(resp);
+                    status = raw.statusCode();
+                    if (status >= 200 && status < 300) {
+                        result.complete(raw);
+                        return;
+                    }
+                    TrutoException error = errorFor(raw);
+                    delay = call.retryDelay(raw, error, retries);
+                    if (delay < 0) {
+                        result.completeExceptionally(call.failed(error));
+                        return;
+                    }
                 }
-                RawResponse raw = toRaw(resp);
-                if (raw.statusCode() >= 200 && raw.statusCode() < 300) {
-                    result.complete(raw);
-                    return;
-                }
-                long delay = call.retryDelay(raw, retries);
-                if (delay < 0) {
-                    result.completeExceptionally(errorFor(raw));
-                    return;
-                }
+                int seen = status;
                 later(delay, result, () -> {
-                    call.beforeRetry(retries + 1, raw.statusCode());
+                    call.beforeRetry(retries + 1, seen);
                     attempt(call, retries + 1, result);
                 });
             } catch (Throwable t) {
@@ -495,30 +663,8 @@ public final class ApiClient {
         return c;
     }
 
-    private static void sleep(long ms) {
-        if (ms <= 0) {
-            return;
-        }
-        try {
-            Thread.sleep(ms);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new TrutoTransportException("interrupted while waiting to retry", e);
-        }
-    }
-
     private static RawResponse toRaw(HttpResponse<byte[]> resp) {
         return new RawResponse(resp.statusCode(), resp.headers().map(), resp.body());
-    }
-
-    private static TrutoTimeoutException timeoutError(Call call, Throwable cause) {
-        return new TrutoTimeoutException("request timed out: " + call.request.method() + " "
-                + call.request.uri().getPath(), cause);
-    }
-
-    private static TrutoTransportException transportError(Call call, Throwable cause) {
-        return new TrutoTransportException("request failed: " + call.request.method() + " "
-                + call.request.uri().getPath() + ": " + cause, cause);
     }
 
     static TrutoException errorFor(RawResponse r) {

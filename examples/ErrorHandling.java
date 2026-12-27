@@ -27,7 +27,9 @@ public class ErrorHandling {
         } catch (TrutoTimeoutException e) {
             System.err.println("timed out");
         } catch (TrutoException e) {
-            if (e.isNotFound()) {
+            if (e.isUnclearWrite()) {
+                System.err.println("the write may have gone through, look the record up first: " + e.getMessage());
+            } else if (e.isNotFound()) {
                 System.err.println("not found: " + e.getJsonBody());
             } else {
                 System.err.println(e.getStatusCode() + " " + e.getStatusText() + ": " + e.getBody());
