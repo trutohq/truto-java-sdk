@@ -52,6 +52,11 @@ public class TrutoException extends RuntimeException {
      * lost, came too late, or left the outcome open. The record may already exist, so look it up
      * before you send the write again. The message says so too.
      *
+     * <p>A write with {@link RequestOptions.Builder#safeToRetry safeToRetry(true)} and no
+     * {@code Idempotency-Key} that the API reads for that call counts as a read. For it this is false
+     * and the message has no warning, although each try may have made a record, unless the answer
+     * itself has {@code "truto_write_result": "unclear"}.
+     *
      * @return true when the outcome of a write is not known
      */
     public boolean isUnclearWrite() {

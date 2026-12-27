@@ -222,6 +222,9 @@ public final class RequestOptions {
          * <p>With {@code true} the call repeats like a read, also after a 408, 502, 503 or 504 and after
          * a broken connection. Use it for a {@code POST} that only searches, and for a batch request
          * that only reads. On a create, {@code true} can make the record twice.
+         * Without an {@code Idempotency-Key} that the API reads for that call, such a write counts as a
+         * read: when it fails, {@link TrutoException#isUnclearWrite()} is false and the message has no
+         * warning, unless the answer itself has {@code "truto_write_result": "unclear"}.
          *
          * <p>With {@code false} the call counts as a write. Use it for a {@code list}, {@code get} or
          * {@code download} that an override points at an address that writes.

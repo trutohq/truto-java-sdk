@@ -37,7 +37,11 @@ write again after a lost answer, and that could make a record twice.
 
 - `RequestOptions.builder().safeToRetry(true)` repeats a call like a read. Use
   it for a `POST` that only searches. On a create it can make the record twice.
-  `safeToRetry(false)` makes a call count as a write.
+  Without an `Idempotency-Key` that the API reads for that call, such a write
+  counts as a read: when it fails, `isUnclearWrite()` is false and the message
+  has no warning, unless the answer itself has
+  `"truto_write_result": "unclear"`. `safeToRetry(false)` makes a call count as
+  a write.
 - `TrutoClient.builder().safeToRetry(...)` sets the same for every call. Prefer
   the single call: with `true`, creates are repeated too.
 - `TrutoException.isUnclearWrite()` is true when a write may have gone through.

@@ -661,6 +661,10 @@ public final class TrutoClient {
          * make a record twice.</strong> Set {@link RequestOptions.Builder#safeToRetry} on the single call
          * instead. With {@code false} every call counts as a write, reads too.
          *
+         * <p>With {@code true}, a write without an {@code Idempotency-Key} that the API reads for that
+         * call counts as a read: when it fails, {@link TrutoException#isUnclearWrite()} is false and the
+         * message has no warning, unless the answer itself has {@code "truto_write_result": "unclear"}.
+         *
          * @param value true to repeat every call like a read, false to treat every call as a write
          * @return this builder
          */

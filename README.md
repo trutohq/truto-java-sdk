@@ -223,7 +223,10 @@ RequestOptions search = RequestOptions.builder()
 
 - **`safeToRetry(true)` on a create can make the record twice.** The client
   builder has the option too, for every call. Prefer the single call: on the
-  client, `true` covers creates as well.
+  client, `true` covers creates as well. Without an `Idempotency-Key` that the
+  API reads for that call, such a write counts as a read: when it fails,
+  `isUnclearWrite()` is false and the message has no warning, unless the
+  answer itself has `"truto_write_result": "unclear"`.
 - `safeToRetry(false)` makes a call count as a write. A `list`, `get` or
   `download` that an override points at an address that writes still counts as
   a read, because the SDK sees only its name. Set `safeToRetry(false)` or
