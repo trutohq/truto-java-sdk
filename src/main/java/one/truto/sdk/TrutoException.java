@@ -12,11 +12,17 @@ import java.util.Map;
  */
 public class TrutoException extends RuntimeException {
     private static final long serialVersionUID = 1L;
+    private static final String MAY_EXIST =
+            "This write may have gone through, so the record may already exist. Check before you send it again.";
+    private static final String NEW_KEY =
+            " Then use a new Idempotency-Key: the old one can return this error again for 24 hours.";
 
     private final int statusCode;
     private final String statusText;
     private final transient Object body;
     private final transient Map<String, List<String>> headers;
+    /** What the message says after its own text; null when the outcome is clear. */
+    private String unclearWrite;
 
     /**
      * Creates an error for an HTTP response.
@@ -35,6 +41,41 @@ public class TrutoException extends RuntimeException {
         this.statusText = statusText == null ? "" : statusText;
         this.body = body;
         this.headers = headers == null ? Collections.emptyMap() : Collections.unmodifiableMap(headers);
+    }
+
+    void markUnclearWrite(boolean keyed) {
+        unclearWrite = keyed ? MAY_EXIST + NEW_KEY : MAY_EXIST;
+    }
+
+    /**
+     * Whether this call was a write that may have gone through, although it failed: its answer was
+     * lost, came too late, or left the outcome open. The record may already exist, so look it up
+     * before you send the write again. The message says so too.
+     *
+     * @return true when the outcome of a write is not known
+     */
+    public boolean isUnclearWrite() {
+        return unclearWrite != null;
+    }
+
+    /**
+     * What went wrong. For an unclear write ({@link #isUnclearWrite()}) it ends with the advice to
+     * check whether the record exists.
+     *
+     * @return the message
+     */
+    @Override
+    public String getMessage() {
+        String message = super.getMessage();
+        if (unclearWrite == null) {
+            return message;
+        }
+        String text = message == null ? "" : message.trim();
+        if (text.isEmpty()) {
+            return unclearWrite;
+        }
+        boolean ended = ".!?".indexOf(text.charAt(text.length() - 1)) >= 0;
+        return text + (ended ? " " : ". ") + unclearWrite;
     }
 
     /**

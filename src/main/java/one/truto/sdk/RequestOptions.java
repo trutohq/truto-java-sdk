@@ -25,6 +25,7 @@ public final class RequestOptions {
     private final Duration timeout;
     private final Integer maxRetries;
     private final boolean noRetry;
+    private final Boolean safeToRetry;
     private final Set<Integer> retryStatusCodes;
     private final RetryListener onRetry;
     private final RateLimitListener onRateLimited;
@@ -34,6 +35,7 @@ public final class RequestOptions {
         this.timeout = b.timeout;
         this.maxRetries = b.maxRetries;
         this.noRetry = b.noRetry;
+        this.safeToRetry = b.safeToRetry;
         this.retryStatusCodes = Collections.unmodifiableSet(new LinkedHashSet<>(b.retryStatusCodes));
         this.onRetry = b.onRetry;
         this.onRateLimited = b.onRateLimited;
@@ -94,7 +96,17 @@ public final class RequestOptions {
     }
 
     /**
-     * Status codes retried in addition to the defaults (408, 409, 425, 429, 502, 503, 504).
+     * Whether the caller says that sending this call twice does no harm, or null when not set.
+     *
+     * @return the choice, or null for the client's
+     */
+    public Boolean safeToRetry() {
+        return safeToRetry;
+    }
+
+    /**
+     * Status codes retried in addition to the defaults (408, 409, 425, 429, 502, 503, 504). A 408
+     * or a code of 500 and up repeats a write only with {@link Builder#safeToRetry}.
      *
      * @return the extra status codes
      */
@@ -126,6 +138,7 @@ public final class RequestOptions {
         private Duration timeout;
         private Integer maxRetries;
         private boolean noRetry;
+        private Boolean safeToRetry;
         private final Set<Integer> retryStatusCodes = new LinkedHashSet<>();
         private RetryListener onRetry;
         private RateLimitListener onRateLimited;
@@ -203,7 +216,30 @@ public final class RequestOptions {
         }
 
         /**
-         * Adds status codes to retry on.
+         * Says whether sending this call twice does no harm. Unset, the SDK decides: a read is safe, a
+         * write is not.
+         *
+         * <p>With {@code true} the call repeats like a read, also after a 408, 502, 503 or 504 and after
+         * a broken connection. Use it for a {@code POST} that only searches, and for a batch request
+         * that only reads. On a create, {@code true} can make the record twice.
+         *
+         * <p>With {@code false} the call counts as a write. Use it for a {@code list}, {@code get} or
+         * {@code download} that an override points at an address that writes.
+         *
+         * <p>It has no effect on {@code webhooks().test}, {@code observabilityDestinations().test} and
+         * {@code integratedAccounts().createMcpServer}, which are never repeated.
+         *
+         * @param value true to repeat the call like a read, false to treat it as a write
+         * @return this builder
+         */
+        public Builder safeToRetry(boolean value) {
+            this.safeToRetry = value;
+            return this;
+        }
+
+        /**
+         * Adds status codes to retry on. A 408 or a code of 500 and up does not say whether a write
+         * went through, so it repeats a write only with {@link #safeToRetry}.
          *
          * @param codes the extra status codes
          * @return this builder

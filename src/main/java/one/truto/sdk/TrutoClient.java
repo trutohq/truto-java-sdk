@@ -62,7 +62,7 @@ import one.truto.sdk.resources.Workflows;
  */
 public final class TrutoClient {
     /** SDK version, sent in the {@code User-Agent} header. */
-    public static final String VERSION = "0.1.0";
+    public static final String VERSION = "0.2.0";
     /** The default base URL. */
     public static final String DEFAULT_BASE_URL = "https://api.truto.one";
     /** The default request timeout. */
@@ -126,8 +126,8 @@ public final class TrutoClient {
                         .connectTimeout(b.timeout)
                         .followRedirects(HttpClient.Redirect.NORMAL)
                         .build();
-        this.api = new ApiClient(base, b.token, http, b.timeout, b.maxRetries, b.defaultRetryAfter, b.onRetry,
-                b.onRateLimited);
+        this.api = new ApiClient(base, b.token, http, b.timeout, b.maxRetries, b.safeToRetry,
+                b.defaultRetryAfter, b.onRetry, b.onRateLimited);
         this.apiTokens = new ApiTokens(api);
         this.environments = new Environments(api);
         this.categories = new Categories(api);
@@ -594,6 +594,7 @@ public final class TrutoClient {
         private String baseUrl;
         private Duration timeout = DEFAULT_TIMEOUT;
         private int maxRetries = DEFAULT_MAX_RETRIES;
+        private Boolean safeToRetry;
         private Duration defaultRetryAfter = DEFAULT_RETRY_AFTER;
         private HttpClient httpClient;
         private RetryListener onRetry;
@@ -640,7 +641,8 @@ public final class TrutoClient {
         }
 
         /**
-         * Maximum retries per request (default 3).
+         * Maximum retries per request (default 3). A write is repeated only after a 409, 425 or 429, or
+         * when nothing was sent; {@link #safeToRetry} changes that.
          *
          * @param value the maximum (0 disables retries)
          * @return this builder
@@ -650,6 +652,20 @@ public final class TrutoClient {
                 throw new IllegalArgumentException("maxRetries must be >= 0");
             }
             this.maxRetries = value;
+            return this;
+        }
+
+        /**
+         * Says for every call of this client whether sending it twice does no harm, unless a request
+         * sets its own. <strong>With {@code true}, writes go out again after a lost answer, and that can
+         * make a record twice.</strong> Set {@link RequestOptions.Builder#safeToRetry} on the single call
+         * instead. With {@code false} every call counts as a write, reads too.
+         *
+         * @param value true to repeat every call like a read, false to treat every call as a write
+         * @return this builder
+         */
+        public Builder safeToRetry(boolean value) {
+            this.safeToRetry = value;
             return this;
         }
 
