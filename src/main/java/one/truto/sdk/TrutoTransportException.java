@@ -1,6 +1,9 @@
 package one.truto.sdk;
 
-/** The request failed before a response arrived (connection refused, reset, DNS, ...). Status code is 0. */
+/**
+ * No response arrived (connection refused, reset, DNS, ...). Status code is 0. When the connection
+ * broke after a write was sent, the write may have gone through: see {@link #isUnclearWrite()}.
+ */
 public class TrutoTransportException extends TrutoException {
     private static final long serialVersionUID = 1L;
 

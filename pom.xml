@@ -6,7 +6,7 @@
 
   <groupId>one.truto</groupId>
   <artifactId>truto-java-sdk</artifactId>
-  <version>0.1.0</version>
+  <version>0.2.0</version>
   <packaging>jar</packaging>
 
   <name>Truto Java SDK</name>
