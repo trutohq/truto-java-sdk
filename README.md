@@ -17,14 +17,14 @@ Maven:
 <dependency>
   <groupId>one.truto</groupId>
   <artifactId>truto-java-sdk</artifactId>
-  <version>0.1.0</version>
+  <version>0.2.0</version>
 </dependency>
 ```
 
 Gradle:
 
 ```kotlin
-implementation("one.truto:truto-java-sdk:0.1.0")
+implementation("one.truto:truto-java-sdk:0.2.0")
 ```
 
 Requires Java 11 or later. The only runtime dependency is Jackson.
@@ -58,6 +58,7 @@ TrutoClient truto = TrutoClient.builder()
     .maxRetries(3)                             // default
     .defaultRetryAfter(Duration.ofSeconds(10)) // 429 without Retry-After
     .httpClient(myHttpClient)                  // optional custom java.net.http.HttpClient
+    // .safeToRetry(true)                      // can make a record twice: set it per call instead
     .onRetry((retry, status) -> log.warn("retry {} after {}", retry, status))
     .onRateLimited((seconds, retries) -> log.warn("rate limited for {}s", seconds))
     .build();
@@ -175,6 +176,7 @@ try {
 } catch (TrutoTransportException e) {      // no response (connection refused, ...)
 } catch (TrutoDecodeException e) {         // 2xx body did not fit the type
 } catch (TrutoException e) {
+    e.isUnclearWrite(); // a write that may have gone through: check first
     e.getStatusCode();  e.getStatusText();
     e.getBody();        // JsonNode for JSON bodies, String otherwise
     e.getJsonBody();    e.getHeaders();
@@ -182,21 +184,72 @@ try {
 }
 ```
 
+`isUnclearWrite()` works on all of these types; see
+[Retries and timeouts](#retries-and-timeouts).
+
 Async methods complete exceptionally with the same exceptions (wrapped in
 `CompletionException` by `join()`).
 
 ## Retries and timeouts
 
-Requests are retried on 408, 409, 425, 429, 502, 503 and 504 and on
-connection errors, never on timeouts. A 429 waits for `Retry-After` seconds
-(or the default retry-after); other statuses use exponential backoff with full
-jitter (500 ms base, 10 s cap). Per request:
+What the SDK does after a failed call depends on the answer, and on whether
+the call reads or writes:
+
+| Answer | A read | A write |
+|---|---|---|
+| 429, 425 | repeated after `Retry-After` | repeated after `Retry-After`, with the limit below |
+| 409 | repeated | repeated |
+| 408, 502, 503, 504, a broken connection | repeated | not repeated |
+| Nothing was sent (the connection was refused) | repeated | repeated |
+| The SDK's own timeout, a 2xx it cannot read | not repeated | not repeated |
+
+After an answer of the third row, a write may have gone through and only its
+answer was lost. Sending it again can make the record twice. So the SDK
+throws, `isUnclearWrite()` is true, and the message says "This write may have
+gone through, so the record may already exist. Check before you send it
+again." The same goes for any other 5xx, the SDK's own timeout and a 2xx it
+cannot read.
+
+A read is a `GET`, `HEAD` or `OPTIONS`, a unified or proxy method named
+`list`, `get` or `download`, and the MCP calls `initialize` and `tools/list`.
+Every other call is a write, also a batch request or a `POST` that only
+searches. Set `safeToRetry(true)` on a call that is safe to send twice:
+
+```java
+RequestOptions search = RequestOptions.builder()
+    .safeToRetry(true)
+    .build();
+```
+
+- **`safeToRetry(true)` on a create can make the record twice.** The client
+  builder has the option too, for every call. Prefer the single call: on the
+  client, `true` covers creates as well.
+- `safeToRetry(false)` makes a call count as a write. A `list`, `get` or
+  `download` that an override points at an address that writes still counts as
+  a read, because the SDK sees only its name. Set `safeToRetry(false)` or
+  `noRetry()` on it.
+- **The limit of a repeat after a 429 or 425:** some writes make several
+  requests to the app. Such a call can get a 429 for a later request, after an
+  earlier one already wrote. The API does not say so yet, so the SDK repeats
+  the whole call, and the first part can be written twice. If that would do
+  harm, set `noRetry()` on the call.
+- An error answer that has `"truto_write_result": "unclear"` in its body is
+  not repeated, whatever its status, unless you set `safeToRetry(true)`.
+- `webhooks().test`, `observabilityDestinations().test` and
+  `integratedAccounts().createMcpServer` are sent once, whatever the answer.
+- The JDK's own `HttpClient` can also send a request again. Do not set the
+  system property `jdk.httpclient.enableAllMethodRetry`: it makes the JDK
+  repeat writes on a broken connection, and the SDK cannot see that.
+
+A 429 waits for `Retry-After` seconds, or the default retry-after without the
+header. A 425 waits for `Retry-After` when it has one. Everything else uses
+exponential backoff with full jitter (500 ms base, 10 s cap). Per request:
 
 ```java
 RequestOptions opts = RequestOptions.builder()
     .timeout(Duration.ofSeconds(5))
     .maxRetries(1)
-    .retryStatusCodes(500)          // in addition to the defaults
+    .retryStatusCodes(500)          // in addition to the defaults; a 5xx repeats reads only
     .noRetry()                      // or disable retries entirely
     .header("X-Request-Id", "abc")
     .onRetry((retry, status) -> {})
@@ -204,7 +257,28 @@ RequestOptions opts = RequestOptions.builder()
     .build();
 ```
 
-Cancelling an async future stops any further retries.
+### Idempotency keys
+
+A write with an `Idempotency-Key` header is also sent once after an unclear
+answer. To repeat it, set `safeToRetry(true)` with the key. The API reads the
+key on creates, updates and custom methods of the unified and proxy APIs and on
+batch requests, and ignores it elsewhere (deletes, the custom API, webhooks).
+
+A key makes a second record less likely. It does not rule one out:
+
+- For 24 hours, a call with the same key gets the stored first answer, errors
+  too: a stored 502 comes back.
+- A repeat that is sent while the first call still runs, or soon after it, may
+  run again.
+
+After an unclear answer, look the record up first. If it is not there, send the
+call with a new key.
+
+### Cancelling
+
+Cancelling the future of `truto.http().sendAsync` stops any further retries.
+Cancelling the future of another async method does not: its call goes on. A
+write you cancel may still go through.
 
 ## Endpoints the SDK does not wrap
 

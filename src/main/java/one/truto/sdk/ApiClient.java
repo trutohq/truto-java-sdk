@@ -575,7 +575,13 @@ public final class ApiClient {
      */
     public CompletableFuture<RawResponse> sendAsync(String method, String path, Map<String, ?> query,
             Object body, RequestOptions options) {
-        return runAsync(() -> new Call(method, path, query, body, options), r -> r);
+        Call call;
+        try {
+            call = new Call(method, path, query, body, options);
+        } catch (RuntimeException e) {
+            return CompletableFuture.failedFuture(e);
+        }
+        return sendAsync(call); // not a future derived from it, because cancelling that one stops nothing
     }
 
     private CompletableFuture<RawResponse> sendAsync(Call call) {

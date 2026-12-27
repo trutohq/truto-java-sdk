@@ -18,6 +18,9 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import one.truto.sdk.CountingServer.Reply;
 import one.truto.sdk.UnclearWriteTest.Mode;
 import one.truto.sdk.UnclearWriteTest.Send;
@@ -180,6 +183,18 @@ class SafeToRetryTest {
         TrutoException refused = assertThrows(TrutoException.class, () -> call.with(nobody, safe(true)));
         assertEquals(List.of(), retries);
         assertFalse(refused.isUnclearWrite());
+    }
+
+    @Test
+    void cancellingSendAsyncStopsTheRetries() throws Exception {
+        CountDownLatch waiting = new CountDownLatch(1);
+        server.script(json(429, "{}", "Retry-After: 1"), OK);
+        TrutoClient c = client().onRateLimited((s, n) -> waiting.countDown()).build();
+        CompletableFuture<RawResponse> f = c.http().sendAsync("GET", "proxy/contacts", null, null, null);
+        assertTrue(waiting.await(20, TimeUnit.SECONDS));
+        f.cancel(true);
+        Thread.sleep(1500); // past the wait that Retry-After asked for
+        assertEquals(1, server.count());
     }
 
     // ------------------------------------------------------------ writes without a body
